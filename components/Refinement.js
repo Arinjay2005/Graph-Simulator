@@ -1,5 +1,16 @@
-import { useEffect } from 'react';
-import { drawGraph, VERTEX_RADIUS, GRID_SIZE, isPointOnSegment, doLineSegmentsIntersect } from './Shared';
+import { useEffect, useState } from 'react';
+import {
+  drawGraph,
+  drawVertexShape,
+  drawGrid,
+  drawGridHover,
+  VERTEX_RADIUS,
+  CANVAS_WIDTH,
+  GRID_SIZE,
+  snapToGrid,
+  isPointOnSegment,
+  doLineSegmentsIntersect,
+} from './Shared';
 import {
   validateOrthogonalGraph,
   traceFaces,
@@ -246,6 +257,10 @@ function repairFrontByMovingFarSide(points, corner, corners, cornerIndex, frontI
     to: { x: movedSegB.x, y: movedSegB.y },
     shiftAmount: Math.abs(shiftAmount),
     movedCount: movingIds.length,
+    moves: movingIds.map((id) => ({
+      from: { x: previous.get(id).x, y: previous.get(id).y },
+      to: { x: points.get(id).x, y: points.get(id).y },
+    })),
   };
 }
 
@@ -261,6 +276,52 @@ function splitFrontAtProjection(points, wallChain, direction, projected, newId) 
     }
   }
   throw new Error('project(e) does not lie on the repaired front(e) wall');
+}
+
+// RECTANGLE COLOURING:- Greedy (first-fit) 
+const RECT_PALETTE = [
+  { name: 'Blue', fill: '#3b82f6' },
+  { name: 'Amber', fill: '#f59e0b' },
+  { name: 'Green', fill: '#22c55e' },
+  { name: 'Pink', fill: '#ec4899' },
+  { name: 'Violet', fill: '#8b5cf6' },
+  { name: 'Orange', fill: '#f97316' },
+  { name: 'Teal', fill: '#14b8a6' },
+  { name: 'Red', fill: '#ef4444' },
+];
+
+export function getRectangleColour(index) {
+  if (index < RECT_PALETTE.length) return RECT_PALETTE[index];
+  return { name: `Colour ${index + 1}`, fill: `hsl(${(index * 47) % 360}, 70%, 50%)` };
+}
+
+function faceRectangleInfo(points, fromId, dir) {
+  let corners;
+  try {
+    corners = computeTurns(traceFaceFromSeed(points, fromId, dir));
+  } catch (err) {
+    return null;
+  }
+  if (corners.some((c) => c.turn === -1)) return null;
+  const convex = corners.filter((c) => c.turn === 1);
+  if (convex.length !== 4) return null;
+  const ids = corners.map((c) => c.pointId);
+  if (new Set(ids).size !== ids.length) return null;
+  return { key: convex.map((c) => c.pointId).sort().join('|'), cornerIds: convex.map((c) => c.pointId) };
+}
+
+function rectBounds(points, cornerIds) {
+  const xs = cornerIds.map((id) => points.get(id).x);
+  const ys = cornerIds.map((id) => points.get(id).y);
+  return { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+}
+
+function rectsAreAdjacent(a, b, eps = 0.5) {
+  const overlapX = Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0);
+  const overlapY = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+  const touchX = Math.abs(a.x1 - b.x0) < eps || Math.abs(b.x1 - a.x0) < eps;
+  const touchY = Math.abs(a.y1 - b.y0) < eps || Math.abs(b.y1 - a.y0) < eps;
+  return (touchX && overlapY > eps) || (touchY && overlapX > eps);
 }
 
 // Algorithm
@@ -309,6 +370,63 @@ export function runRefinement(vertices, edges) {
   let dummyCounter = 0;
   const knownDummyIds = new Set();
 
+  const rectangles = [];
+  const rectangleKeys = new Set();
+
+  const registerRectangleFromSeed = (fromId, dir) => {
+    const info = faceRectangleInfo(points, fromId, dir);
+    if (!info || rectangleKeys.has(info.key)) return null;
+    const bounds = rectBounds(points, info.cornerIds);
+    const neighbours = rectangles.filter((other) => rectsAreAdjacent(bounds, rectBounds(points, other.cornerIds)));
+    const used = new Set(neighbours.map((n) => n.colourIndex));
+    let colourIndex = 0;
+    while (used.has(colourIndex)) colourIndex++;
+    const rect = {
+      id: rectangles.length + 1,
+      key: info.key,
+      cornerIds: info.cornerIds,
+      colourIndex,
+      neighbourIds: neighbours.map((n) => n.id),
+    };
+    rectangles.push(rect);
+    rectangleKeys.add(info.key);
+    return rect;
+  };
+
+  const detectRectanglesAroundEdge = (aId, bId) => {
+    const dir = segmentDirection(points.get(aId), points.get(bId));
+    return [registerRectangleFromSeed(aId, dir), registerRectangleFromSeed(bId, OPP[dir])].filter(Boolean);
+  };
+
+  const buildRectangleSnapshots = () =>
+    rectangles.map((r) => ({
+      id: r.id,
+      colourIndex: r.colourIndex,
+      corners: r.cornerIds.map((id) => ({ x: points.get(id).x, y: points.get(id).y })),
+    }));
+
+  const describeFormed = (formed) =>
+    formed
+      .map((r) => {
+        const colour = getRectangleColour(r.colourIndex).name;
+        const why = r.neighbourIds.length === 0
+          ? 'no coloured neighbours yet, so it takes the first colour'
+          : `lowest colour not used by neighbour${r.neighbourIds.length > 1 ? 's' : ''} ${r.neighbourIds.map((id) => `R${id}`).join(', ')}`;
+        return `R${r.id} → ${colour} (${why})`;
+      })
+      .join('; ');
+
+  const recordFormedRectangles = (formed, extra = {}, prefix = '') => {
+    if (formed.length === 0) return;
+    history.push(
+      snapshot({
+        ...extra,
+        newRectangleIds: formed.map((r) => r.id),
+        message: `${prefix}${formed.length > 1 ? 'Rectangles' : 'Rectangle'} formed and shaded — ${describeFormed(formed)}.`,
+      })
+    );
+  };
+
   const registerDummy = (id, x, y, kind) => {
     if (knownDummyIds.has(id)) return;
     knownDummyIds.add(id);
@@ -337,6 +455,8 @@ export function runRefinement(vertices, edges) {
       pointPositions: getPointPositions(points),
       boundingBoxSegments: boundingBoxPreview,
       showBoundingBox: false,
+      rectangles: buildRectangleSnapshots(),
+      newRectangleIds: [],
       message: '',
       ...extra,
     };
@@ -475,6 +595,13 @@ export function runRefinement(vertices, edges) {
 
       let repair = null;
       if (distanceFromSegB < GRID_SIZE - 0.5) {
+        // Step 1: the normal graph
+        const preShiftState = snapshot({
+          activeFaceIndex: faceIdx,
+          showBoundingBox: isOuter,
+          activeCorner: { x: corner.x, y: corner.y },
+          traversal: buildLiveTraversal(originalCorners, cornerIndex, frontIdx, points),
+        });
         try {
           repair = repairFrontByMovingFarSide(
             points,
@@ -496,14 +623,30 @@ export function runRefinement(vertices, edges) {
         if (repair) {
           shouldFitCanvas = true;
           if (isOuter) refreshBoxPreview();
-          history.push(snapshot({
+          // Step 3: the graph after the shift
+          const postShiftState = snapshot({
             activeFaceIndex: faceIdx,
             showBoundingBox: isOuter,
             activeCorner: { x: corner.x, y: corner.y },
             traversal: buildLiveTraversal(originalCorners, cornerIndex, frontIdx, points),
             frontRepairEdge: repair,
             message: `Extended front(e) by ${Math.round(repair.shiftAmount)} px (${repair.shiftAmount/40} grid units) and shifted ${repair.movedCount} far-side point(s) by the same amount.`,
-          }));
+          });
+          // Step 2: the OLD graph with the NEW graph overlaid on it
+          history.push({
+            ...preShiftState,
+            fitCanvas: true,
+            shiftOverlay: {
+              pointPositions: postShiftState.pointPositions,
+              dummyVertices: postShiftState.dummyVertices,
+              extendEdges: postShiftState.extendEdges,
+              boundingBoxSegments: isOuter ? postShiftState.boundingBoxSegments : [],
+              rectangles: postShiftState.rectangles,
+              moves: repair.moves,
+            },
+            message: `Shift preview: the purple overlay is the graph after front(e) is extended by ${Math.round(repair.shiftAmount)} px (${repair.shiftAmount / 40} grid units). The ${repair.movedCount} far-side point(s) move with it.`,
+          });
+          history.push(postShiftState);
         }
       }
 
@@ -558,6 +701,12 @@ export function runRefinement(vertices, edges) {
         extendEdges: [...extendEdges],
         message: `Added extend(e) to project(e) at (${Math.round(projected.x)}, ${Math.round(projected.y)}).`,
       }));
+      recordFormedRectangles(detectRectanglesAroundEdge(corner.pointId, targetId), {
+        activeFaceIndex: faceIdx,
+        showBoundingBox: isOuter,
+        dummyVertices: [...dummyVertices],
+        extendEdges: [...extendEdges],
+      });
     }
 
     // Outer face: all front(e) shifts are finished, so build the box from the FINAL coordinates.
@@ -641,7 +790,22 @@ export function runRefinement(vertices, edges) {
             message: `Added extend(e) to (${Math.round(hit.x)}, ${Math.round(hit.y)}) on the bounding rectangle.`,
           })
         );
+        recordFormedRectangles(detectRectanglesAroundEdge(liveCorner.pointId, targetId), {
+          activeFaceIndex: faceIdx,
+          showBoundingBox: isOuter,
+          dummyVertices: [...dummyVertices],
+          extendEdges: [...extendEdges],
+        });
       });
+    }
+
+    if (!isOuter) {
+      const alreadyRect = registerRectangleFromSeed(seed.seedFromId, seed.seedDir);
+      recordFormedRectangles(alreadyRect ? [alreadyRect] : [], {
+        activeFaceIndex: faceIdx,
+        dummyVertices: [...dummyVertices],
+        extendEdges: [...extendEdges],
+      }, `${faceLabel} needed no extension — it is already a rectangle. `);
     }
 
     const addedDummies = dummyVertices.length - initialDummyCount;
@@ -669,6 +833,19 @@ export function runRefinement(vertices, edges) {
     throw err;
   }
 
+  try {
+    const stragglers = [];
+    traceFaces(points).forEach((f) => {
+      const r = registerRectangleFromSeed(f.seedFromId, f.seedDir);
+      if (r) stragglers.push(r);
+    });
+    recordFormedRectangles(stragglers, {
+      dummyVertices: [...dummyVertices],
+      extendEdges: [...extendEdges],
+    });
+  } catch (err) {
+  }
+
   let borderEdges = [];
   if (boxSeed) {
     const finalBoxCorners = traceFaceFromSeed(points, boxSeed.seedFromId, boxSeed.seedDir);
@@ -685,7 +862,7 @@ export function runRefinement(vertices, edges) {
       extendEdges: [...extendEdges],
       borderEdges,
       showBoundingBox: false,
-      message: `Refinement complete — ${dummyVertices.length} vertices added and ${extendEdges.length} edge(s) extended. Now every face is a rectangle.`,
+      message: `Refinement complete — ${dummyVertices.length} vertices added and ${extendEdges.length} edge(s) extended. Now every face is a rectangle — ${rectangles.length} rectangle(s) shaded using ${new Set(rectangles.map((r) => r.colourIndex)).size} colour(s).`,
     })
   );
 
@@ -763,6 +940,150 @@ export function flattenRefinedGraph(vertices, edges, state) {
 
 // RENDERING
 
+function drawFormedRectangles(ctx, state) {
+  const newIds = state.newRectangleIds || [];
+  (state.rectangles || []).forEach((rect) => {
+    const colour = getRectangleColour(rect.colourIndex);
+    const trace = () => {
+      ctx.beginPath();
+      rect.corners.forEach((c, i) => (i === 0 ? ctx.moveTo(c.x, c.y) : ctx.lineTo(c.x, c.y)));
+      ctx.closePath();
+    };
+    ctx.save();
+    trace();
+    ctx.globalAlpha = 0.4;
+    ctx.fillStyle = colour.fill;
+    ctx.fill();
+    ctx.restore();
+    if (newIds.includes(rect.id)) {
+      ctx.save();
+      trace();
+      ctx.setLineDash([8, 5]);
+      ctx.strokeStyle = colour.fill;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.restore();
+    }
+  });
+}
+
+export function drawPaintedRectangleFills(ctx, rectangles) {
+  drawFormedRectangles(ctx, { rectangles, newRectangleIds: [] });
+}
+
+export function drawPaintedRectangleLabels(ctx, rectangles) {
+  drawRectangleLabels(ctx, { rectangles });
+}
+
+function drawRectangleLabels(ctx, state) {
+  (state.rectangles || []).forEach((rect) => {
+    const cx = rect.corners.reduce((sum, c) => sum + c.x, 0) / rect.corners.length;
+    const cy = rect.corners.reduce((sum, c) => sum + c.y, 0) / rect.corners.length;
+    ctx.save();
+    ctx.font = 'bold 13px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#0f172a';
+    ctx.fillText(`R${rect.id}`, cx, cy);
+    ctx.restore();
+  });
+}
+
+const SHIFT_COLOUR = '#a855f7';
+const samePos = (a, b) => Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5;
+
+function buildShiftOverlay(state, vertices, edges, renderVertices, renderEdges) {
+  const overlay = state.shiftOverlay;
+  const pos = overlay.pointPositions || {};
+  const afterVertices = vertices.map((v) => ({ ...v, ...(pos[String(v.id)] || {}) }));
+
+  const lines = [];
+  edges.forEach((edge, edgeIdx) => {
+    const beforeSource = renderVertices.find((v) => v.id === edge.source);
+    const beforeTarget = renderVertices.find((v) => v.id === edge.target);
+    const afterSource = afterVertices.find((v) => v.id === edge.source);
+    const afterTarget = afterVertices.find((v) => v.id === edge.target);
+    if (!beforeSource || !beforeTarget || !afterSource || !afterTarget) return;
+    const beforeChain = [beforeSource, ...(renderEdges[edgeIdx].bends || []), beforeTarget];
+    const afterChain = [
+      afterSource,
+      ...(edge.bends || []).map((bend, bendIdx) => ({ ...bend, ...(pos[`d${edgeIdx}_${bendIdx}`] || {}) })),
+      afterTarget,
+    ];
+    for (let i = 0; i < afterChain.length - 1; i++) {
+      const unchanged = samePos(beforeChain[i], afterChain[i]) && samePos(beforeChain[i + 1], afterChain[i + 1]);
+      if (!unchanged) lines.push({ a: afterChain[i], b: afterChain[i + 1] });
+    }
+  });
+
+  (overlay.extendEdges || []).forEach((edge, i) => {
+    const before = (state.extendEdges || [])[i];
+    if (!before || !samePos(before.from, edge.from) || !samePos(before.to, edge.to)) lines.push({ a: edge.from, b: edge.to });
+  });
+
+  if (state.showBoundingBox) {
+    (overlay.boundingBoxSegments || []).forEach((seg, i) => {
+      const before = (state.boundingBoxSegments || [])[i];
+      if (!before || !samePos(before.a, seg.a) || !samePos(before.b, seg.b)) lines.push({ a: seg.a, b: seg.b });
+    });
+  }
+
+  const ghostVertices = afterVertices.filter((after) => {
+    const before = renderVertices.find((v) => v.id === after.id);
+    return before && !samePos(before, after);
+  });
+
+  return { lines, ghostVertices, moves: overlay.moves || [] };
+}
+
+function drawShiftOverlayLines(ctx, overlay) {
+  ctx.save();
+  ctx.strokeStyle = SHIFT_COLOUR;
+  ctx.lineWidth = 4;
+  ctx.setLineDash([9, 5]);
+  overlay.lines.forEach(({ a, b }) => {
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  });
+  ctx.restore();
+}
+
+function drawShiftOverlayMarkers(ctx, overlay) {
+  ctx.save();
+  ctx.setLineDash([]);
+
+  overlay.ghostVertices.forEach((v) => {
+    ctx.beginPath();
+    ctx.arc(v.x, v.y, VERTEX_RADIUS, 0, 2 * Math.PI);
+    ctx.fillStyle = 'rgba(168, 85, 247, 0.55)';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = SHIFT_COLOUR;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 14px "Segoe UI", sans-serif';
+    ctx.fillText(v.id, v.x, v.y);
+  });
+
+  ctx.strokeStyle = SHIFT_COLOUR;
+  ctx.fillStyle = SHIFT_COLOUR;
+  ctx.lineWidth = 2.5;
+  overlay.moves.forEach((move) => {
+    if (!overlay.ghostVertices.some((g) => samePos(g, move.to))) {
+      ctx.beginPath();
+      ctx.arc(move.to.x, move.to.y, 5, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  });
+  ctx.restore();
+}
+
 export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
   const positions = state && state.pointPositions ? state.pointPositions : {};
   const renderVertices = vertices.map((vertex) => ({
@@ -776,8 +1097,10 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
       ...(positions[`d${edgeIdx}_${bendIdx}`] || {}),
     })),
   }));
+  if (state) drawFormedRectangles(ctx, state);
   drawGraph(ctx, renderVertices, renderEdges, {});
   if (!state) return;
+  drawRectangleLabels(ctx, state);
 
   (state.traversal || []).forEach((item) => {
     const previous = item.previous;
@@ -789,11 +1112,6 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
     ctx.lineTo(item.x, item.y);
     ctx.stroke();
     ctx.restore();
-
-    ctx.beginPath();
-    ctx.arc(item.x, item.y, item.isFront ? 9 : 6, 0, 2 * Math.PI);
-    ctx.fillStyle = item.isFront ? '#f43f5e' : item.isStart ? '#ff9f0a' : '#38bdf8';
-    ctx.fill();
   });
 
   if (state.showBoundingBox && state.boundingBoxSegments && state.boundingBoxSegments.length > 0) {
@@ -857,24 +1175,6 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
     ctx.restore();
   }
 
-  (state.dummyVertices || []).forEach((d) => {
-    ctx.beginPath();
-    ctx.arc(d.x, d.y, 7, 0, 2 * Math.PI);
-    ctx.fillStyle = d.kind === 'projected' ? '#f43f5e' : d.kind === 'boundary' ? '#38bdf8' : '#0f172a';
-    ctx.fill();
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.stroke();
-  });
-
-  if (state.activeCorner) {
-    ctx.beginPath();
-    ctx.arc(state.activeCorner.x, state.activeCorner.y, VERTEX_RADIUS + 6, 0, 2 * Math.PI);
-    ctx.strokeStyle = '#ff9f0a';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-  }
-
   if (state.highlightEdge) {
     const src = renderVertices.find((v) => v.id === state.highlightEdge.source);
     const tgt = renderVertices.find((v) => v.id === state.highlightEdge.target);
@@ -908,10 +1208,97 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
     ctx.stroke();
     ctx.restore();
   });
+
+  const shiftOverlay = state.shiftOverlay ? buildShiftOverlay(state, vertices, edges, renderVertices, renderEdges) : null;
+  if (shiftOverlay) drawShiftOverlayLines(ctx, shiftOverlay);
+
+  renderVertices.forEach((vertex) => {
+    drawVertexShape(ctx, vertex.x, vertex.y, vertex.id, '#0a84ff', false);
+  });
+
+  (state.traversal || []).forEach((item) => {
+    ctx.beginPath();
+    ctx.arc(item.x, item.y, item.isFront ? 9 : 6, 0, 2 * Math.PI);
+    ctx.fillStyle = item.isFront ? '#f43f5e' : item.isStart ? '#ff9f0a' : '#38bdf8';
+    ctx.fill();
+  });
+
+  (state.dummyVertices || []).forEach((d) => {
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, 7, 0, 2 * Math.PI);
+    ctx.fillStyle = d.kind === 'projected' ? '#f43f5e' : d.kind === 'boundary' ? '#38bdf8' : '#0f172a';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  });
+
+  if (state.activeCorner) {
+    ctx.beginPath();
+    ctx.arc(state.activeCorner.x, state.activeCorner.y, VERTEX_RADIUS + 6, 0, 2 * Math.PI);
+    ctx.strokeStyle = '#ff9f0a';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+
+  if (shiftOverlay) drawShiftOverlayMarkers(ctx, shiftOverlay);
 }
 
 export function drawRefinementOriginalCanvas(ctx, vertices, edges) {
   drawGraph(ctx, vertices, edges, {});
+}
+
+// Download Step Image
+
+export function renderRefinementStepImage({ vertices, edges, state, dimensions, options, hoverPoint }) {
+  const canvas = document.createElement('canvas');
+  canvas.width = dimensions.width;
+  canvas.height = dimensions.height;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.save();
+  ctx.translate(dimensions.offsetX, dimensions.offsetY);
+
+  const bounds = {
+    minX: -dimensions.offsetX,
+    minY: -dimensions.offsetY,
+    maxX: canvas.width - dimensions.offsetX,
+    maxY: canvas.height - dimensions.offsetY,
+  };
+  const labelScale = canvas.width / CANVAS_WIDTH;
+
+  if (options.grid || options.axis) {
+    drawGrid(ctx, canvas.width, canvas.height, GRID_SIZE, bounds, labelScale, {
+      showGrid: options.grid,
+      showAxis: options.axis,
+    });
+  }
+
+  drawRefinementMainCanvas(ctx, vertices, edges, state);
+
+  if (options.hover && hoverPoint) {
+    drawGridHover(ctx, hoverPoint, bounds, labelScale);
+  }
+
+  ctx.restore();
+  return canvas;
+}
+
+export function downloadCanvasAsPng(canvas, filename) {
+  canvas.toBlob((blob) => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }, 'image/png');
 }
 
 // PLAYBACK / UI
@@ -942,6 +1329,7 @@ export function RefinementControls({
   refinementHistory,
   onLaunch,
   onExit,
+  onDownload,
   styles,
 }) {
   return (
@@ -974,6 +1362,7 @@ export function RefinementControls({
             <button onClick={() => setRefinementStep(Math.min(refinementHistory.length - 1, refinementStep + 1))} disabled={refinementStep === refinementHistory.length - 1} style={{ ...styles.btnAction, opacity: refinementStep === refinementHistory.length - 1 ? 0.5 : 1 }}>Next ⏭️</button>
           </div>
           <button onClick={() => { setRefinementStep(refinementHistory.length - 1); setRefinementAlgoMode('finished'); }} style={{ ...styles.btnAction, marginTop: '8px' }}>⏭️ Skip to End</button>
+          <button onClick={onDownload} style={{ ...styles.btnAction, backgroundColor: '#0a84ff', borderColor: '#0a84ff', marginTop: '8px' }}>🖼️ Download This Step</button>
           <button onClick={onExit} style={{ ...styles.btnAction, backgroundColor: '#ff3b30', borderColor: '#ff3b30', marginTop: '10px' }}>⏹️ Exit Refinement</button>
         </div>
       )}
@@ -1007,6 +1396,161 @@ export function RefinementStatusBox({ refinementAlgoMode, currentState, styles }
           </div>
         </div>
       )}
+      {currentState.rectangles && currentState.rectangles.length > 0 && (
+        <div style={{ fontSize: '13px', color: '#cbd5e1' }}>
+          <div style={{ marginBottom: '6px' }}>
+            Rectangles formed: <strong style={{ color: '#fff' }}>{currentState.rectangles.length}</strong>
+            {' · '}Colours used: <strong style={{ color: '#fff' }}>{new Set(currentState.rectangles.map((r) => r.colourIndex)).size}</strong>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
+            {currentState.rectangles.map((r) => (
+              <span
+                key={r.id}
+                title={getRectangleColour(r.colourIndex).name}
+                style={{
+                  backgroundColor: getRectangleColour(r.colourIndex).fill,
+                  color: '#0f172a',
+                  fontWeight: 'bold',
+                  padding: '3px 8px',
+                  borderRadius: '4px',
+                  outline: (currentState.newRectangleIds || []).includes(r.id) ? '2px solid #fff' : 'none',
+                }}
+              >
+                R{r.id}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function resolveDownloadHover(options, bounds) {
+  if (!options.hover) return { hoverPoint: null };
+  const xText = String(options.hoverX ?? '').trim();
+  const yText = String(options.hoverY ?? '').trim();
+  if (xText === '' || yText === '') {
+    return { error: 'Grid Hover is selected, so please enter both the X and Y coordinates of the point to highlight (or untick Grid Hover).' };
+  }
+  const x = Number(xText);
+  const y = Number(yText);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return { error: 'X and Y must be valid numbers.' };
+  }
+  const point = snapToGrid(x, y);
+  if (point.x < bounds.minX || point.x > bounds.maxX || point.y < bounds.minY || point.y > bounds.maxY) {
+    return {
+      error: `(${point.x}, ${point.y}) is outside the graph area. X must be between ${Math.ceil(bounds.minX)} and ${Math.floor(bounds.maxX)}, and Y between ${Math.ceil(bounds.minY)} and ${Math.floor(bounds.maxY)}.`,
+    };
+  }
+  return { hoverPoint: point };
+}
+
+export function RefinementDownloadDialog({ options, setOptions, step, totalSteps, bounds, onConfirm, onCancel, styles }) {
+  const [error, setError] = useState('');
+
+  const update = (patch) => {
+    setError('');
+    setOptions({ ...options, ...patch });
+  };
+
+  const handleOk = () => {
+    const result = resolveDownloadHover(options, bounds);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    onConfirm(result.hoverPoint);
+  };
+
+  const rows = [
+    { key: 'grid', label: 'Background Grid', hint: 'Dashed grid lines and intersection dots.' },
+    { key: 'hover', label: 'Grid Hover', hint: 'Crosshair and X/Y tags at a grid point that you choose below.' },
+    { key: 'axis', label: 'XY-Axis', hint: 'The X / Y coordinate labels along the top and left edges.' },
+  ];
+  const coordInput = (field, label) => (
+    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#cbd5e1' }}>
+      {label}
+      <input
+        type="number"
+        step={GRID_SIZE}
+        value={options[field] ?? ''}
+        onChange={(e) => update({ [field]: e.target.value })}
+        onKeyDown={(e) => e.key === 'Enter' && handleOk()}
+        placeholder={label}
+        style={{
+          width: '90px',
+          padding: '6px 8px',
+          fontSize: '14px',
+          textAlign: 'center',
+          borderRadius: '6px',
+          border: `1px solid ${error && String(options[field] ?? '').trim() === '' ? '#ff453a' : '#475569'}`,
+          backgroundColor: '#1e293b',
+          color: '#fff',
+        }}
+      />
+    </label>
+  );
+
+  return (
+    <div style={styles.modalOverlay} onClick={onCancel}>
+      <div style={{ ...styles.weightBox, textAlign: 'left', minWidth: '360px', maxWidth: '440px' }} onClick={(e) => e.stopPropagation()}>
+        <h3 style={{ ...styles.modalTitle, textAlign: 'center', marginBottom: '5px' }}>Download Graph Image</h3>
+        <p style={{ margin: '0 0 18px 0', color: '#94a3b8', fontSize: '13px', textAlign: 'center' }}>
+          Step {step} / {totalSteps} — choose what to include.
+        </p>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '16px' }}>
+          {rows.map((row) => (
+            <div
+              key={row.key}
+              style={{
+                padding: '10px 12px',
+                backgroundColor: '#0f172a',
+                border: `1px solid ${options[row.key] ? '#0a84ff' : '#334155'}`,
+                borderRadius: '8px',
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '12px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={!!options[row.key]}
+                  onChange={(e) => update({ [row.key]: e.target.checked })}
+                  style={{ marginTop: '3px', width: '16px', height: '16px', accentColor: '#0a84ff' }}
+                />
+                <span>
+                  <span style={{ display: 'block', fontWeight: 'bold', fontSize: '15px', color: '#fff' }}>{row.label}</span>
+                  <span style={{ display: 'block', fontSize: '12px', color: '#94a3b8', marginTop: '2px' }}>{row.hint}</span>
+                </span>
+              </label>
+
+              {row.key === 'hover' && options.hover && (
+                <div style={{ marginTop: '10px', paddingLeft: '28px' }}>
+                  <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                    {coordInput('hoverX', 'X')}
+                    {coordInput('hoverY', 'Y')}
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#64748b', marginTop: '6px' }}>
+                    Use the same X / Y values shown on the grid axis. Values snap to the nearest grid point (multiples of {GRID_SIZE}).
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {error && (
+          <div style={{ marginBottom: '16px', padding: '10px 12px', backgroundColor: 'rgba(255, 59, 48, 0.15)', border: '1px solid #ff453a', borderRadius: '8px', color: '#fecaca', fontSize: '13px', lineHeight: '1.5' }}>
+            ⚠️ {error}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: '10px' }}>
+          <button onClick={handleOk} style={{ ...styles.btnPrimary, flex: 1 }}>OK</button>
+          <button onClick={onCancel} style={{ ...styles.btnAction, flex: 1, padding: '12px', fontSize: '15px' }}>Cancel</button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1041,6 +1585,8 @@ export function RefinementOriginalGraphPanel({ rightCanvasRef, canvasWidth, canv
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '14px', height: '14px', borderRadius: '50%', backgroundColor: '#f43f5e', border: '2px solid #fff' }}></div> <strong>Dummy (projected):</strong> project(e) — either a T-junction splitting an existing wall (or the rectangle) in two, or a landing exactly on an existing vertex.</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '16px', height: '4px', backgroundColor: '#ff9f0a' }}></div> <strong>Extend edge</strong> — extend(e).</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '16px', height: '4px', backgroundColor: '#f43f5e' }}></div> <strong>Border edge</strong> — the surrounding rectangle, once it's a real part of the graph.</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ display: 'flex', flexShrink: 0 }}><div style={{ width: '10px', height: '14px', backgroundColor: '#3b82f6', opacity: 0.6 }}></div><div style={{ width: '10px', height: '14px', backgroundColor: '#f59e0b', opacity: 0.6 }}></div><div style={{ width: '10px', height: '14px', backgroundColor: '#22c55e', opacity: 0.6 }}></div></div> <strong>Shaded rectangle (R1, R2, …)</strong> — a face that has become a rectangle. Neighbouring rectangles never share a colour (greedy colouring).</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '16px', height: '0px', borderTop: '4px dashed #a855f7', flexShrink: 0 }}></div> <strong>Shift preview (purple)</strong> — how the graph will look after front(e) is extended, drawn over the current graph.</div>
       </div>
     </div>
   );

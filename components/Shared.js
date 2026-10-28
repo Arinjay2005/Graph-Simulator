@@ -25,6 +25,15 @@ export function getGraphCanvasDimensions(vertices, edges, state) {
     if (state.showBoundingBox) {
       (state.boundingBoxSegments || []).forEach((segment) => points.push(segment.a, segment.b));
     }
+    if (state.shiftOverlay) {
+      const overlay = state.shiftOverlay;
+      Object.values(overlay.pointPositions || {}).forEach((point) => points.push(point));
+      (overlay.dummyVertices || []).forEach((point) => points.push(point));
+      (overlay.extendEdges || []).forEach((edge) => points.push(edge.from, edge.to));
+      if (state.showBoundingBox) {
+        (overlay.boundingBoxSegments || []).forEach((segment) => points.push(segment.a, segment.b));
+      }
+    }
   }
 
   if (points.length === 0) {
@@ -60,11 +69,11 @@ export function pointToSegmentDistance(px, py, x1, y1, x2, y2) {
 }
 
 // Faint dotted/dashed grid background for Orthogonal Mode.
-export function drawGrid(ctx, width, height, gridSize = GRID_SIZE, bounds = null, labelScale = 1) {
+export function drawGrid(ctx, width, height, gridSize = GRID_SIZE, bounds = null, labelScale = 1, parts = {}) {
+  const { showGrid = true, showAxis = true } = parts;
+  if (!showGrid && !showAxis) return;
+
   ctx.save();
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
-  ctx.lineWidth = 1;
-  ctx.setLineDash([4, 4]);
 
   const minX = bounds ? Math.floor(bounds.minX / gridSize) * gridSize : 0;
   const maxX = bounds ? Math.ceil(bounds.maxX / gridSize) * gridSize : width;
@@ -74,49 +83,60 @@ export function drawGrid(ctx, width, height, gridSize = GRID_SIZE, bounds = null
   const viewLeft = bounds ? bounds.minX : 0;
   const viewTop = bounds ? bounds.minY : 0;
 
-  for (let x = minX; x <= maxX; x += gridSize) {
-    ctx.beginPath();
-    ctx.moveTo(x, minY);
-    ctx.lineTo(x, maxY);
-    ctx.stroke();
-  }
-  for (let y = minY; y <= maxY; y += gridSize) {
-    ctx.beginPath();
-    ctx.moveTo(minX, y);
-    ctx.lineTo(maxX, y);
-    ctx.stroke();
-  }
+  if (showGrid) {
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
 
-  ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(71, 85, 105, 0.9)';
-  ctx.font = `${11 * labelScale}px "Segoe UI", sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  
-  const xTickCount = Math.floor((maxX - minX) / gridSize) + 1;
-  for (let tick = 0; tick < xTickCount; tick++) {
-    const x = minX + tick * gridSize;
-    ctx.textAlign = tick === 0 ? 'left' : tick === xTickCount - 1 ? 'right' : 'center';
-    ctx.fillText(`X ${x}`, tick === 0 ? x + 3 * labelScale : tick === xTickCount - 1 ? x - 3 * labelScale : x, viewTop + 5 * labelScale);
-  }
-  
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  
-  const yTickCount = Math.floor((maxY - minY) / gridSize) + 1;
-  for (let tick = 0; tick < yTickCount; tick++) {
-    const y = minY + tick * gridSize;
-    const labelY = tick === 0 ? y + 7 * labelScale : tick === yTickCount - 1 ? y - 7 * labelScale : y;
-    ctx.fillText(`Y ${y}`, viewLeft + 5 * labelScale, labelY);
-  }
-
-  ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-  for (let x = minX; x <= maxX; x += gridSize) {
+    for (let x = minX; x <= maxX; x += gridSize) {
+      ctx.beginPath();
+      ctx.moveTo(x, minY);
+      ctx.lineTo(x, maxY);
+      ctx.stroke();
+    }
     for (let y = minY; y <= maxY; y += gridSize) {
       ctx.beginPath();
-      ctx.arc(x, y, 1.6, 0, 2 * Math.PI);
-      ctx.fill();
+      ctx.moveTo(minX, y);
+      ctx.lineTo(maxX, y);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  if (showAxis) {
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(71, 85, 105, 0.9)';
+    ctx.font = `${11 * labelScale}px "Segoe UI", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+
+    const xTickCount = Math.floor((maxX - minX) / gridSize) + 1;
+    for (let tick = 0; tick < xTickCount; tick++) {
+      const x = minX + tick * gridSize;
+      ctx.textAlign = tick === 0 ? 'left' : tick === xTickCount - 1 ? 'right' : 'center';
+      ctx.fillText(`X ${x}`, tick === 0 ? x + 3 * labelScale : tick === xTickCount - 1 ? x - 3 * labelScale : x, viewTop + 5 * labelScale);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    const yTickCount = Math.floor((maxY - minY) / gridSize) + 1;
+    for (let tick = 0; tick < yTickCount; tick++) {
+      const y = minY + tick * gridSize;
+      const labelY = tick === 0 ? y + 7 * labelScale : tick === yTickCount - 1 ? y - 7 * labelScale : y;
+      ctx.fillText(`Y ${y}`, viewLeft + 5 * labelScale, labelY);
+    }
+  }
+
+  if (showGrid) {
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+    for (let x = minX; x <= maxX; x += gridSize) {
+      for (let y = minY; y <= maxY; y += gridSize) {
+        ctx.beginPath();
+        ctx.arc(x, y, 1.6, 0, 2 * Math.PI);
+        ctx.fill();
+      }
     }
   }
   ctx.restore();

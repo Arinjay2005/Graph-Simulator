@@ -38,6 +38,11 @@ import {
   RefinementControls,
   RefinementStatusBox,
   RefinementOriginalGraphPanel,
+  RefinementDownloadDialog,
+  drawPaintedRectangleFills,
+  drawPaintedRectangleLabels,
+  renderRefinementStepImage,
+  downloadCanvasAsPng,
   drawRefinementMainCanvas,
   drawRefinementOriginalCanvas,
 } from './Refinement';
@@ -120,27 +125,63 @@ const GraphCanvas = () => {
   const [lockedCanvas, setLockedCanvas] = useState(null);
   const [hoverPoint, setHoverPoint] = useState(null);
   const [isGridHoverOn, setIsGridHoverOn] = useState(false);
+  const [downloadDialogOpen, setDownloadDialogOpen] = useState(false);
+  const [downloadOptions, setDownloadOptions] = useState({ grid: true, hover: false, axis: true, hoverX: '', hoverY: '' });
 
-  const cloneGraph = (graphVertices, graphEdges) => ({
+  const [paintedRectangles, setPaintedRectangles] = useState([]);
+  const [pendingModification, setPendingModification] = useState(null);
+  const bypassModificationGuard = useRef(false);
+
+  const cloneGraph = (graphVertices, graphEdges, graphRectangles = []) => ({
     vertices: graphVertices.map((vertex) => ({ ...vertex })),
     edges: graphEdges.map((edge) => ({ ...edge, bends: edge.bends ? edge.bends.map((bend) => ({ ...bend })) : undefined })),
+    rectangles: graphRectangles.map((r) => ({ ...r, corners: r.corners.map((c) => ({ ...c })) })),
   });
 
-  const commitGraphChange = (nextVertices, nextEdges) => {
-    setUndoStack((stack) => [...stack.slice(-99), cloneGraph(vertices, edges)]);
+  const applyGraphCommit = (nextVertices, nextEdges) => {
+    setUndoStack((stack) => [...stack.slice(-99), cloneGraph(vertices, edges, paintedRectangles)]);
     setRedoStack([]);
     setVertices(nextVertices);
     setEdges(nextEdges);
+  };
+
+  const requestModification = (run) => {
+    if (bypassModificationGuard.current || paintedRectangles.length === 0) {
+      run();
+      return;
+    }
+    if (pendingModification) return;
+    setPendingModification({ run });
+  };
+
+  const confirmModification = () => {
+    if (!pendingModification) return;
+    const { run } = pendingModification;
+    setPendingModification(null);
+    setPaintedRectangles([]);
+    bypassModificationGuard.current = true;
+    try {
+      run();
+    } finally {
+      bypassModificationGuard.current = false;
+    }
+  };
+
+  const cancelModification = () => setPendingModification(null);
+
+  const commitGraphChange = (nextVertices, nextEdges) => {
+    requestModification(() => applyGraphCommit(nextVertices, nextEdges));
   };
 
   const undoGraphChange = () => {
     if (algoMode !== 'idle' || forceAlgoMode !== 'idle' || refinementAlgoMode !== 'idle' || refinementFailureInfo) return;
     if (undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1];
-    setRedoStack([...redoStack, cloneGraph(vertices, edges)]);
+    setRedoStack([...redoStack, cloneGraph(vertices, edges, paintedRectangles)]);
     setUndoStack(undoStack.slice(0, -1));
     setVertices(previous.vertices);
     setEdges(previous.edges);
+    setPaintedRectangles(previous.rectangles || []);
     setSelectedVertexId(null);
     setPendingEdge(null);
     setPendingEdgePath(null);
@@ -150,10 +191,11 @@ const GraphCanvas = () => {
     if (algoMode !== 'idle' || forceAlgoMode !== 'idle' || refinementAlgoMode !== 'idle' || refinementFailureInfo) return;
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
-    setUndoStack([...undoStack, cloneGraph(vertices, edges)].slice(-100));
+    setUndoStack([...undoStack, cloneGraph(vertices, edges, paintedRectangles)].slice(-100));
     setRedoStack(redoStack.slice(0, -1));
     setVertices(next.vertices);
     setEdges(next.edges);
+    setPaintedRectangles(next.rectangles || []);
     setSelectedVertexId(null);
     setPendingEdge(null);
     setPendingEdgePath(null);
@@ -174,15 +216,26 @@ const GraphCanvas = () => {
   };
 
   const handleExitForceAlgo = () => {
-    if (forceHistory.length > 0) commitGraphChange(forceHistory[forceStep], edges);
-    setForceAlgoMode('idle'); setForceHistory([]); setForceStep(0); setActiveAlgoPanel('none');
+    const finish = () => {
+      if (forceHistory.length > 0) commitGraphChange(forceHistory[forceStep], edges);
+      setForceAlgoMode('idle'); setForceHistory([]); setForceStep(0); setActiveAlgoPanel('none');
+    };
+    if (forceHistory.length > 0) requestModification(finish);
+    else finish();
   };
 
   const finishExitRefinement = (choice) => {
     if (choice === 'new') {
       const finalState = refinementHistory[refinementStep];
       const flat = flattenRefinedGraph(vertices, edges, finalState);
-      commitGraphChange(flat.vertices, flat.edges);
+      applyGraphCommit(flat.vertices, flat.edges);
+      setPaintedRectangles(
+        (finalState.rectangles || []).map((r) => ({
+          id: r.id,
+          colourIndex: r.colourIndex,
+          corners: r.corners.map((c) => ({ x: c.x, y: c.y })),
+        }))
+      );
       setLockedCanvas(
         graphExceedsDefaultCanvas(flat.vertices, flat.edges)
           ? getGraphCanvasDimensions(flat.vertices, flat.edges, { fitCanvas: true })
@@ -215,6 +268,7 @@ const GraphCanvas = () => {
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
+      if (pendingModification) return;
       const isModifierPressed = e.ctrlKey || e.metaKey;
       if (isModifierPressed && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault();
@@ -237,6 +291,7 @@ const GraphCanvas = () => {
   }, [
     isOrthogonalMode, pendingEdgePath, undoStack, redoStack, vertices, edges,
     algoMode, forceAlgoMode, refinementAlgoMode, refinementFailureInfo,
+    paintedRectangles, pendingModification,
   ]);
 
   // --- ALGORITHM PANEL SELECTORS ---
@@ -319,6 +374,26 @@ const GraphCanvas = () => {
       : activeLockedCanvas || getGraphCanvasDimensions(vertices, edges, refinementDisplayState);
   const sideCanvas = activeLockedCanvas || defaultCanvas;
 
+  const handleOpenDownloadDialog = () => {
+    if (refinementAlgoMode === 'running') setRefinementAlgoMode('paused');
+    setDownloadDialogOpen(true);
+  };
+
+  const handleConfirmDownload = (hoverPoint) => {
+    const state = refinementHistory[refinementStep];
+    if (!state) { setDownloadDialogOpen(false); return; }
+    const image = renderRefinementStepImage({
+      vertices,
+      edges,
+      state,
+      dimensions: canvasDimensions,
+      options: downloadOptions,
+      hoverPoint,
+    });
+    downloadCanvasAsPng(image, `refinement_step_${refinementStep}.png`);
+    setDownloadDialogOpen(false);
+  };
+
   const handleExitRefinementRequest = () => {
     setRefinementAlgoMode('paused');
     setExitRefinementChoice(true);
@@ -326,11 +401,16 @@ const GraphCanvas = () => {
 
   const handleToggleWeighted = (weighted) => {
     if (!enforceIdleMode()) return;
-    setIsWeighted(weighted);
-    if (!weighted) {
+    if (weighted) {
+      setIsWeighted(true);
+      return;
+    }
+    // Going unweighted resets every weight to 1, which edits the graph.
+    requestModification(() => {
+      setIsWeighted(false);
       commitGraphChange(vertices, edges.map((e) => ({ ...e, weight: 1 })));
       if (mode === 'editWeight') setMode('draw');
-    }
+    });
   };
 
   // --- LIVE SYNC: GRAPH TO TEXT ---
@@ -376,7 +456,10 @@ const GraphCanvas = () => {
         if (forceAlgoMode !== 'idle' && forceAlgoMode !== 'config' && forceHistory.length > 0) {
           renderVertices = forceHistory[forceStep];
         }
+        const showPainted = paintedRectangles.length > 0 && forceAlgoMode === 'idle';
+        if (showPainted) drawPaintedRectangleFills(ctx, paintedRectangles);
         drawGraph(ctx, renderVertices, edges, { mode, isWeighted, selectedVertexId });
+        if (showPainted) drawPaintedRectangleLabels(ctx, paintedRectangles);
 
         if (pendingEdgePath) {
           const startVertex = vertices.find((v) => v.id === pendingEdgePath.startId);
@@ -434,7 +517,7 @@ const GraphCanvas = () => {
     forceAlgoMode, forceHistory, forceStep,
     isOrthogonalMode, pendingEdgePath,
     refinementAlgoMode, refinementHistory, refinementStep,
-    refinementFailureInfo, hoverPoint, isGridHoverOn,
+    refinementFailureInfo, hoverPoint, isGridHoverOn, paintedRectangles,
     canvasDimensions.width, canvasDimensions.height,
     canvasDimensions.offsetX, canvasDimensions.offsetY,
     sideCanvas.width, sideCanvas.height, sideCanvas.offsetX, sideCanvas.offsetY,
@@ -526,7 +609,7 @@ const GraphCanvas = () => {
 
     if (clickedVertex) {
       if (selectedVertexId === null) {
-        setSelectedVertexId(clickedVertex.id);
+        requestModification(() => setSelectedVertexId(clickedVertex.id));
       } else {
         if (selectedVertexId !== clickedVertex.id) {
           const edgeExists = edges.some(
@@ -566,7 +649,7 @@ const GraphCanvas = () => {
 
     if (!pendingEdgePath) {
       if (clickedVertex) {
-        setPendingEdgePath({ startId: clickedVertex.id, points: [] });
+        requestModification(() => setPendingEdgePath({ startId: clickedVertex.id, points: [] }));
       } else {
         const existingIds = vertices.map((v) => v.id).sort((a, b) => a - b);
         let newId = 1;
@@ -721,14 +804,17 @@ const GraphCanvas = () => {
 
   const handleClear = () => {
     if (!enforceIdleMode()) return;
-    commitGraphChange([], []); setSelectedVertexId(null);
-    setMatrixInput(''); setListInput(''); setError('');
-    setAlgoMode('idle'); setAlgoHistory([]); setAlgoStep(0);
-    setForceAlgoMode('idle'); setForceHistory([]); setForceStep(0);
-    setRefinementAlgoMode('idle'); setRefinementHistory([]); setRefinementStep(0);
-    setRefinementFailureInfo(null);
-    setPendingEdgePath(null); setActiveAlgoPanel('none');
-    setLockedCanvas(null);
+    requestModification(() => {
+      commitGraphChange([], []); setSelectedVertexId(null);
+      setPaintedRectangles([]);
+      setMatrixInput(''); setListInput(''); setError('');
+      setAlgoMode('idle'); setAlgoHistory([]); setAlgoStep(0);
+      setForceAlgoMode('idle'); setForceHistory([]); setForceStep(0);
+      setRefinementAlgoMode('idle'); setRefinementHistory([]); setRefinementStep(0);
+      setRefinementFailureInfo(null);
+      setPendingEdgePath(null); setActiveAlgoPanel('none');
+      setLockedCanvas(null);
+    });
   };
 
   const styles = {
@@ -924,7 +1010,7 @@ const GraphCanvas = () => {
             <RefinementControls
               refinementAlgoMode={refinementAlgoMode} setRefinementAlgoMode={setRefinementAlgoMode}
               refinementStep={refinementStep} setRefinementStep={setRefinementStep} refinementHistory={refinementHistory}
-              onLaunch={handleSelectRefinement} onExit={handleExitRefinementRequest} styles={styles}
+              onLaunch={handleSelectRefinement} onExit={handleExitRefinementRequest} onDownload={handleOpenDownloadDialog} styles={styles}
             />
           </div>
         )}
@@ -1007,6 +1093,43 @@ const GraphCanvas = () => {
           <RefinementOriginalGraphPanel rightCanvasRef={refinementCanvasRef} canvasWidth={sideCanvas.width} canvasHeight={sideCanvas.height} styles={styles} />
         </div>
       </div>
+
+      {downloadDialogOpen && refinementAlgoMode !== 'idle' && (
+        <RefinementDownloadDialog
+          options={downloadOptions}
+          setOptions={setDownloadOptions}
+          step={refinementStep}
+          totalSteps={Math.max(0, refinementHistory.length - 1)}
+          bounds={{
+            minX: -canvasDimensions.offsetX,
+            minY: -canvasDimensions.offsetY,
+            maxX: canvasDimensions.width - canvasDimensions.offsetX,
+            maxY: canvasDimensions.height - canvasDimensions.offsetY,
+          }}
+          onConfirm={handleConfirmDownload}
+          onCancel={() => setDownloadDialogOpen(false)}
+          styles={styles}
+        />
+      )}
+
+      {pendingModification && (
+        <div style={styles.modalOverlay}>
+          <div style={{ ...styles.weightBox, width: '300px', maxWidth: '88vw', boxSizing: 'border-box', padding: '26px 24px' }}>
+            <h3 style={{ ...styles.modalTitle, fontSize: '18px', lineHeight: '1.3' }}>Rectangle Colours Will Be Removed</h3>
+            <p style={{ margin: '0 0 22px 0', color: '#94a3b8', fontSize: '14px', lineHeight: '1.6', textAlign: 'left' }}>
+              This graph still has the rectangle colours copied from the refinement algorithm.
+              <br /><br />
+              Editing the graph (adding or deleting a vertex or edge, or starting an edge from a vertex) will remove all of them.
+              <br /><br />
+              Do you want to continue?
+            </p>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button onClick={confirmModification} style={{ ...styles.btnPrimary, flex: 1, backgroundColor: '#ff9f0a' }}>Continue</button>
+              <button onClick={cancelModification} style={{ ...styles.btnAction, flex: 1, padding: '12px', fontSize: '15px' }}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {exitRefinementChoice && (
         <div style={styles.modalOverlay}>
