@@ -36,7 +36,7 @@ import {
   flattenRefinedGraph,
   useRefinementPlayback,
   RefinementControls,
-  RefinementStatusBox,
+  RefinementLegend,
   RefinementOriginalGraphPanel,
   RefinementDownloadDialog,
   drawPaintedRectangleFills,
@@ -47,6 +47,7 @@ import {
   drawRefinementOriginalCanvas,
 } from './Refinement';
 import { checkOrthogonalSegment } from './RefinementGeometry';
+import { convertOrthogonalRepresentation } from './OrthoConverse';
 
 // True if any vertex/bend sits outside the default canvas (with a vertex-radius margin).
 const graphExceedsDefaultCanvas = (graphVertices, graphEdges) => {
@@ -92,6 +93,7 @@ const GraphCanvas = () => {
   const [selectedVertexId, setSelectedVertexId] = useState(null);
   const [matrixInput, setMatrixInput] = useState('');
   const [listInput, setListInput] = useState('');
+  const [orthoInput, setOrthoInput] = useState('');
   const [error, setError] = useState('');
 
   // --- BFS STATE ---
@@ -459,7 +461,7 @@ const GraphCanvas = () => {
         const showPainted = paintedRectangles.length > 0 && forceAlgoMode === 'idle';
         if (showPainted) drawPaintedRectangleFills(ctx, paintedRectangles);
         drawGraph(ctx, renderVertices, edges, { mode, isWeighted, selectedVertexId });
-        if (showPainted) drawPaintedRectangleLabels(ctx, paintedRectangles);
+        if (showPainted) drawPaintedRectangleLabels(ctx, paintedRectangles, renderVertices);
 
         if (pendingEdgePath) {
           const startVertex = vertices.find((v) => v.id === pendingEdgePath.startId);
@@ -802,12 +804,33 @@ const GraphCanvas = () => {
     } catch (err) { setError('List Error: ' + err.message); }
   };
 
+  const handleOrthoSubmit = () => {
+    if (!enforceIdleMode()) return;
+    try {
+      const result = convertOrthogonalRepresentation(orthoInput);
+      const newVertices = result.vertices.map((v) => ({ id: v.id, x: v.x, y: v.y }));
+      const newEdges = result.edges.map((e) => ({ source: e.source, target: e.target, weight: 1, bends: e.bends }));
+      requestModification(() => {
+        applyGraphCommit(newVertices, newEdges);
+        setLockedCanvas(
+          graphExceedsDefaultCanvas(newVertices, newEdges)
+            ? getGraphCanvasDimensions(newVertices, newEdges, { fitCanvas: true })
+            : null
+        );
+        setIsOrthogonalMode(true);
+        setPendingEdge(null); setPendingEdgePath(null);
+        setSelectedVertexId(null); setMode('draw');
+      });
+      setError('');
+    } catch (err) { setError('Orthogonal Representation Error: ' + err.message); }
+  };
+
   const handleClear = () => {
     if (!enforceIdleMode()) return;
     requestModification(() => {
       commitGraphChange([], []); setSelectedVertexId(null);
       setPaintedRectangles([]);
-      setMatrixInput(''); setListInput(''); setError('');
+      setMatrixInput(''); setListInput(''); setOrthoInput(''); setError('');
       setAlgoMode('idle'); setAlgoHistory([]); setAlgoStep(0);
       setForceAlgoMode('idle'); setForceHistory([]); setForceStep(0);
       setRefinementAlgoMode('idle'); setRefinementHistory([]); setRefinementStep(0);
@@ -1040,11 +1063,12 @@ const GraphCanvas = () => {
         <canvas ref={canvasRef} width={canvasDimensions.width} height={canvasDimensions.height} onClick={handleCanvasClick} onMouseMove={handleCanvasMouseMove} onMouseLeave={() => setHoverPoint(null)} style={styles.canvas} />
 
         <BfsStatusBox algoMode={algoMode} currentAlgoState={currentAlgoState} onExportBfsTree={handleExportBFSTree} styles={styles} />
-        <RefinementStatusBox refinementAlgoMode={refinementAlgoMode} currentState={refinementHistory[refinementStep] || null} styles={styles} />
+        <RefinementLegend refinementAlgoMode={refinementAlgoMode} styles={styles} />
       </div>
 
       <div style={styles.rightCol}>
         <div style={{ display: (algoMode === 'idle' && forceAlgoMode === 'idle' && refinementAlgoMode === 'idle') ? 'flex' : 'none', flexDirection: 'column', gap: '25px' }}>
+          {!isOrthogonalMode && (<>
           <div style={styles.panel}>
             <div style={styles.headerRow}>
               <div>
@@ -1079,6 +1103,27 @@ const GraphCanvas = () => {
             <textarea rows={6} style={styles.textArea} value={listInput} onChange={(e) => setListInput(e.target.value)} placeholder={isWeighted ? '1: 2(5), 3(12)\n2: 1(5)\n3: 1(12)' : '1: 2, 3\n2: 1\n3: 1'} />
             <button onClick={handleListSubmit} style={styles.btnPrimary}>Draw from List</button>
           </div>
+          </>)}
+
+          {isOrthogonalMode && (
+          <div style={styles.panel}>
+            <div style={styles.headerRow}>
+              <div>
+                <h3 style={styles.panelTitle}>Orthogonal Representation</h3>
+                <span style={styles.mappingLabel}>
+                  One line per face, <strong>H(f0)</strong> = outer face. Bend 1 = left, 0 = right, ∅ / null = none. Angles: π/2 or 90, π or 180, 3π/2 or 270.
+                </span>
+              </div>
+              <div style={styles.fileBtnCluster}>
+                <input type="file" id="ortho-upload" accept=".txt" onChange={(e) => handleFileUpload(e, setOrthoInput)} style={styles.hiddenInput} />
+                <label htmlFor="ortho-upload" style={styles.btnFile}>📁 Upload</label>
+                <button onClick={() => handleExport(orthoInput, 'orthogonal_representation.txt')} style={styles.btnFile}>💾 Download</button>
+              </div>
+            </div>
+            <textarea rows={6} style={styles.textArea} value={orthoInput} onChange={(e) => setOrthoInput(e.target.value)} placeholder={'H(f0) = ((e1,11,π/2),(e5,111,3π/2),(e4,∅,π),(e3,∅,π),(e2,∅,π/2))\nH(f1) = ((e1,00,3π/2),(e2,∅,π/2),(e6,00,π))\nH(f2) = ((e5,000,π/2),(e6,11,π/2),(e3,∅,π),(e4,∅,π/2))'} />
+            <button onClick={handleOrthoSubmit} style={styles.btnPrimary}>Draw from Orthogonal Representation</button>
+          </div>
+          )}
         </div>
 
         <div style={{ display: algoMode !== 'idle' ? 'flex' : 'none', flexDirection: 'column', height: '100%' }}>
@@ -1090,7 +1135,7 @@ const GraphCanvas = () => {
         </div>
 
         <div style={{ display: refinementAlgoMode !== 'idle' ? 'flex' : 'none', flexDirection: 'column', height: '100%' }}>
-          <RefinementOriginalGraphPanel rightCanvasRef={refinementCanvasRef} canvasWidth={sideCanvas.width} canvasHeight={sideCanvas.height} styles={styles} />
+          <RefinementOriginalGraphPanel rightCanvasRef={refinementCanvasRef} canvasWidth={sideCanvas.width} canvasHeight={sideCanvas.height} refinementAlgoMode={refinementAlgoMode} currentState={refinementHistory[refinementStep] || null} styles={styles} />
         </div>
       </div>
 

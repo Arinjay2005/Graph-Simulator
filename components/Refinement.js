@@ -26,6 +26,7 @@ import {
   splitSegmentAt,
   samePointish,
 } from './RefinementGeometry';
+import { stretchLayoutForExtension } from './OrthoConverse';
 
 function refinementFailure(message, failureEdges = []) {
   const error = new Error(message);
@@ -258,6 +259,7 @@ function repairFrontByMovingFarSide(points, corner, corners, cornerIndex, frontI
     shiftAmount: Math.abs(shiftAmount),
     movedCount: movingIds.length,
     moves: movingIds.map((id) => ({
+      id,
       from: { x: previous.get(id).x, y: previous.get(id).y },
       to: { x: points.get(id).x, y: points.get(id).y },
     })),
@@ -395,7 +397,9 @@ export function runRefinement(vertices, edges) {
 
   const detectRectanglesAroundEdge = (aId, bId) => {
     const dir = segmentDirection(points.get(aId), points.get(bId));
-    return [registerRectangleFromSeed(aId, dir), registerRectangleFromSeed(bId, OPP[dir])].filter(Boolean);
+    // The face traversed by the path (walked back from the projected point to e') is named first;
+    // the face on the other side of the new extend edge is checked afterwards.
+    return [registerRectangleFromSeed(bId, OPP[dir]), registerRectangleFromSeed(aId, dir)].filter(Boolean);
   };
 
   const buildRectangleSnapshots = () =>
@@ -430,7 +434,7 @@ export function runRefinement(vertices, edges) {
   const registerDummy = (id, x, y, kind) => {
     if (knownDummyIds.has(id)) return;
     knownDummyIds.add(id);
-    dummyVertices.push({ id, x, y, kind });
+    dummyVertices.push({ id, x, y, kind, label: `d${dummyVertices.length + 1}` });
   };
 
   const getOriginalPoints = () =>
@@ -571,37 +575,77 @@ export function runRefinement(vertices, edges) {
       }));
 
       let projected = projectRayOntoLine(corner, corner.arrivingDir, segA, segB);
-      if (!projected) {
-        throw refinementFailure(
-          `Refinement is not possible for this graph: no forward orthogonal line from e' reaches front(e).`,
-          getFailureEdges()
-        );
-      }
 
       const horizontalFront = Math.abs(segA.y - segB.y) < 0.5;
-      const projectionCoordinate = horizontalFront ? projected.x : projected.y;
       const segACoordinate = horizontalFront ? segA.x : segA.y;
       const segBCoordinate = horizontalFront ? segB.x : segB.y;
       const frontDirection = Math.sign(segBCoordinate - segACoordinate);
-      const distanceFromSegA = (projectionCoordinate - segACoordinate) * frontDirection;
-      const distanceFromSegB = (segBCoordinate - projectionCoordinate) * frontDirection;
+      const projectionCoordinate = projected ? (horizontalFront ? projected.x : projected.y) : null;
+      const distanceFromSegA = projected ? (projectionCoordinate - segACoordinate) * frontDirection : -Infinity;
+      const distanceFromSegB = projected ? (segBCoordinate - projectionCoordinate) * frontDirection : -Infinity;
 
-      if (distanceFromSegA <= 0.5) {
-        throw refinementFailure(
-          `Refinement is not possible for this graph: project(e) is at or beyond segA, and only segB can be extended.`,
-          getFailureEdges()
-        );
-      }
+      // Step 1: the normal graph (taken before anything is moved)
+      const preShiftState = snapshot({
+        activeFaceIndex: faceIdx,
+        showBoundingBox: isOuter,
+        activeCorner: { x: corner.x, y: corner.y },
+        traversal: buildLiveTraversal(originalCorners, cornerIndex, frontIdx, points),
+      });
+
+      // Fallback when the local "move the far side" shift cannot work (see OrthoConverse.js):
+      // re-space the whole drawing — shape unchanged, no segment shortened — so that e' can reach front(e).
+      const attemptStretchRelayout = () => {
+        try {
+          const wallDir = segB.arrivingDir;
+          const chain = getWallChain(points, segA.pointId, segB.pointId, wallDir);
+          const layout = stretchLayoutForExtension(points, {
+            cornerId: corner.pointId,
+            rayDir: corner.arrivingDir,
+            wallChain: chain,
+            wallDir,
+            target: horizontalFront ? corner.x : corner.y,
+          });
+          if (!layout) return null;
+          const moves = [];
+          layout.positions.forEach((pos, id) => {
+            const p = points.get(id);
+            if (Math.abs(p.x - pos.x) > 0.5 || Math.abs(p.y - pos.y) > 0.5) {
+              moves.push({ id, from: { x: p.x, y: p.y }, to: { x: pos.x, y: pos.y } });
+            }
+          });
+          if (moves.length === 0) return null;
+          moves.forEach((m) => { const p = points.get(m.id); p.x = m.to.x; p.y = m.to.y; });
+          if (validatePointGraph(points)) {
+            moves.forEach((m) => { const p = points.get(m.id); p.x = m.from.x; p.y = m.from.y; });
+            return null;
+          }
+          const movedSegB = points.get(segB.pointId);
+          return {
+            from: { x: segB.x, y: segB.y },
+            to: { x: movedSegB.x, y: movedSegB.y },
+            shiftAmount: Math.max(...moves.map((m) => Math.max(Math.abs(m.to.x - m.from.x), Math.abs(m.to.y - m.from.y)))),
+            movedCount: moves.length,
+            moves,
+            relayout: true,
+            wall: layout.wall,
+          };
+        } catch (err) {
+          return null;
+        }
+      };
 
       let repair = null;
-      if (distanceFromSegB < GRID_SIZE - 0.5) {
-        // Step 1: the normal graph
-        const preShiftState = snapshot({
-          activeFaceIndex: faceIdx,
-          showBoundingBox: isOuter,
-          activeCorner: { x: corner.x, y: corner.y },
-          traversal: buildLiveTraversal(originalCorners, cornerIndex, frontIdx, points),
-        });
+      if (!projected || distanceFromSegA <= 0.5) {
+        repair = attemptStretchRelayout();
+        if (!repair) {
+          throw refinementFailure(
+            !projected
+              ? `Refinement is not possible for this graph: no forward orthogonal line from e' reaches front(e).`
+              : `Refinement is not possible for this graph: project(e) is at or beyond segA, and only segB can be extended.`,
+            getFailureEdges()
+          );
+        }
+      } else if (distanceFromSegB < GRID_SIZE - 0.5) {
         try {
           repair = repairFrontByMovingFarSide(
             points,
@@ -614,45 +658,62 @@ export function runRefinement(vertices, edges) {
             projected
           );
         } catch (err) {
-          throw refinementFailure(
-            `Refinement is not possible for this graph: front(e) could not be extended safely while traversing ${faceLabel} (${err.message}).`,
-            getFailureEdges()
-          );
-        }
-
-        if (repair) {
-          shouldFitCanvas = true;
-          if (isOuter) refreshBoxPreview();
-          // Step 3: the graph after the shift
-          const postShiftState = snapshot({
-            activeFaceIndex: faceIdx,
-            showBoundingBox: isOuter,
-            activeCorner: { x: corner.x, y: corner.y },
-            traversal: buildLiveTraversal(originalCorners, cornerIndex, frontIdx, points),
-            frontRepairEdge: repair,
-            message: `Extended front(e) by ${Math.round(repair.shiftAmount)} px (${repair.shiftAmount/40} grid units) and shifted ${repair.movedCount} far-side point(s) by the same amount.`,
-          });
-          // Step 2: the OLD graph with the NEW graph overlaid on it
-          history.push({
-            ...preShiftState,
-            fitCanvas: true,
-            shiftOverlay: {
-              pointPositions: postShiftState.pointPositions,
-              dummyVertices: postShiftState.dummyVertices,
-              extendEdges: postShiftState.extendEdges,
-              boundingBoxSegments: isOuter ? postShiftState.boundingBoxSegments : [],
-              rectangles: postShiftState.rectangles,
-              moves: repair.moves,
-            },
-            message: `Shift preview: the purple overlay is the graph after front(e) is extended by ${Math.round(repair.shiftAmount)} px (${repair.shiftAmount / 40} grid units). The ${repair.movedCount} far-side point(s) move with it.`,
-          });
-          history.push(postShiftState);
+          repair = attemptStretchRelayout();
+          if (!repair) {
+            throw refinementFailure(
+              `Refinement is not possible for this graph: front(e) could not be extended safely while traversing ${faceLabel} (${err.message}).`,
+              getFailureEdges()
+            );
+          }
         }
       }
 
+      if (repair) {
+        shouldFitCanvas = true;
+        if (isOuter) refreshBoxPreview();
+        const gridUnits = Math.round((repair.shiftAmount / GRID_SIZE) * 100) / 100;
+        // Step 3: the graph after the shift
+        const postShiftState = snapshot({
+          activeFaceIndex: faceIdx,
+          showBoundingBox: isOuter,
+          activeCorner: { x: corner.x, y: corner.y },
+          traversal: buildLiveTraversal(originalCorners, cornerIndex, frontIdx, points),
+          frontRepairEdge: repair,
+          message: repair.relayout
+            ? `The graph was re-spaced (segments only get longer, the shape is unchanged) so that e' can reach front(e): ${repair.movedCount} point(s) moved, by up to ${gridUnits} grid units.`
+            : `Extended front(e) by ${Math.round(repair.shiftAmount)} px (${repair.shiftAmount / 40} grid units) and shifted ${repair.movedCount} far-side point(s) by the same amount.`,
+        });
+        // Step 2: the OLD graph with the NEW graph overlaid on it
+        history.push({
+          ...preShiftState,
+          fitCanvas: true,
+          shiftOverlay: {
+            pointPositions: postShiftState.pointPositions,
+            dummyVertices: postShiftState.dummyVertices,
+            extendEdges: postShiftState.extendEdges,
+            boundingBoxSegments: isOuter ? postShiftState.boundingBoxSegments : [],
+            rectangles: postShiftState.rectangles,
+            moves: repair.moves,
+          },
+          message: repair.relayout
+            ? `Re-spacing preview: the purple overlay is the graph after it is stretched so that e' can reach front(e). The ${repair.movedCount} moved point(s) are shown in purple; the shape of the graph does not change.`
+            : `Shift preview: the purple overlay is the graph after front(e) is extended by ${Math.round(repair.shiftAmount)} px (${repair.shiftAmount / 40} grid units). The ${repair.movedCount} far-side point(s) move with it.`,
+        });
+        // After a whole-drawing re-spacing there is no separate "after" step: the next step already shows the new layout.
+        if (!repair.relayout) history.push(postShiftState);
+      }
+
       corner = getLiveCorner(originalCorners[cornerIndex], points);
-      segA = getLiveCorner(originalCorners[(frontIdx - 1 + n) % n], points);
-      segB = getLiveCorner(originalCorners[frontIdx % n], points);
+      if (repair && repair.wall) {
+        // the re-spacing forced the extension onto one specific arc of the wall (see OrthoConverse.js)
+        const pa = points.get(repair.wall.a);
+        const pb = points.get(repair.wall.b);
+        segA = { ...segA, pointId: pa.id, x: pa.x, y: pa.y };
+        segB = { ...segB, pointId: pb.id, x: pb.x, y: pb.y, arrivingDir: repair.wall.dir };
+      } else {
+        segA = getLiveCorner(originalCorners[(frontIdx - 1 + n) % n], points);
+        segB = getLiveCorner(originalCorners[frontIdx % n], points);
+      }
       projected = projectRayOntoLine(corner, corner.arrivingDir, segA, segB);
       const wallDirection = segB.arrivingDir;
       const wallChain = getWallChain(points, segA.pointId, segB.pointId, wallDirection);
@@ -971,22 +1032,78 @@ export function drawPaintedRectangleFills(ctx, rectangles) {
   drawFormedRectangles(ctx, { rectangles, newRectangleIds: [] });
 }
 
-export function drawPaintedRectangleLabels(ctx, rectangles) {
-  drawRectangleLabels(ctx, { rectangles });
+export function drawPaintedRectangleLabels(ctx, rectangles, vertices = []) {
+  drawRectangleLabels(ctx, { rectangles }, vertices.map((v) => ({ x: v.x, y: v.y, r: VERTEX_RADIUS })));
 }
 
-function drawRectangleLabels(ctx, state) {
+// Puts each "R#" label at its rectangle's centre; if that spot would overlap a vertex / dummy
+// name (or an earlier rectangle label), it slides to the nearest free spot inside the rectangle.
+function drawRectangleLabels(ctx, state, extraObstacles = []) {
+  ctx.save();
+  ctx.font = 'bold 13px "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#0f172a';
+
+  const circles = [
+    ...extraObstacles,
+    ...(state.dummyVertices || []).map((d) => ({ x: d.x, y: d.y, r: DUMMY_RADIUS })),
+  ];
+  const placedBoxes = [];
+  const PAD = 3;
+  const STEP = 6;
+
+  // Overlap depth between a label box centred at (x, y) and everything already on the canvas.
+  const collision = (x, y, halfW, halfH) => {
+    let total = 0;
+    circles.forEach((c) => {
+      const nx = Math.max(x - halfW, Math.min(c.x, x + halfW));
+      const ny = Math.max(y - halfH, Math.min(c.y, y + halfH));
+      const dist = Math.hypot(c.x - nx, c.y - ny);
+      if (dist < c.r + PAD) total += c.r + PAD - dist;
+    });
+    placedBoxes.forEach((b) => {
+      const ox = Math.min(x + halfW, b.x + b.hw) - Math.max(x - halfW, b.x - b.hw);
+      const oy = Math.min(y + halfH, b.y + b.hh) - Math.max(y - halfH, b.y - b.hh);
+      if (ox > -PAD && oy > -PAD) total += Math.min(ox + PAD, oy + PAD);
+    });
+    return total;
+  };
+
   (state.rectangles || []).forEach((rect) => {
-    const cx = rect.corners.reduce((sum, c) => sum + c.x, 0) / rect.corners.length;
-    const cy = rect.corners.reduce((sum, c) => sum + c.y, 0) / rect.corners.length;
-    ctx.save();
-    ctx.font = 'bold 13px "Segoe UI", sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#0f172a';
-    ctx.fillText(`R${rect.id}`, cx, cy);
-    ctx.restore();
+    const xs = rect.corners.map((c) => c.x);
+    const ys = rect.corners.map((c) => c.y);
+    const x0 = Math.min(...xs);
+    const x1 = Math.max(...xs);
+    const y0 = Math.min(...ys);
+    const y1 = Math.max(...ys);
+    const cx = (x0 + x1) / 2;
+    const cy = (y0 + y1) / 2;
+    const text = `R${rect.id}`;
+    const halfW = ctx.measureText(text).width / 2 + 2;
+    const halfH = 8;
+
+    let best = { x: cx, y: cy, score: collision(cx, cy, halfW, halfH) };
+    if (best.score > 0) {
+      // Candidate spots on a grid inside the rectangle, nearest to the centre first.
+      const candidates = [];
+      for (let x = x0 + halfW + 2; x <= x1 - halfW - 2; x += STEP) {
+        for (let y = y0 + halfH + 2; y <= y1 - halfH - 2; y += STEP) {
+          candidates.push({ x, y, d: Math.hypot(x - cx, y - cy) });
+        }
+      }
+      candidates.sort((a, b) => a.d - b.d);
+      for (const cand of candidates) {
+        const score = collision(cand.x, cand.y, halfW, halfH);
+        if (score === 0) { best = { x: cand.x, y: cand.y, score: 0 }; break; }
+        if (score < best.score) best = { x: cand.x, y: cand.y, score };
+      }
+    }
+
+    ctx.fillText(text, best.x, best.y);
+    placedBoxes.push({ x: best.x, y: best.y, hw: halfW, hh: halfH });
   });
+  ctx.restore();
 }
 
 const SHIFT_COLOUR = '#a855f7';
@@ -1033,7 +1150,7 @@ function buildShiftOverlay(state, vertices, edges, renderVertices, renderEdges) 
     return before && !samePos(before, after);
   });
 
-  return { lines, ghostVertices, moves: overlay.moves || [] };
+  return { lines, ghostVertices, moves: overlay.moves || [], dummyVertices: overlay.dummyVertices || [] };
 }
 
 function drawShiftOverlayLines(ctx, overlay) {
@@ -1075,12 +1192,44 @@ function drawShiftOverlayMarkers(ctx, overlay) {
   ctx.fillStyle = SHIFT_COLOUR;
   ctx.lineWidth = 2.5;
   overlay.moves.forEach((move) => {
-    if (!overlay.ghostVertices.some((g) => samePos(g, move.to))) {
+    const movedDummy = (overlay.dummyVertices || []).find((d) => d.id === move.id);
+    if (movedDummy) {
+      ctx.save();
+      ctx.globalAlpha = 0.85;
+      drawDummyVertex(ctx, movedDummy, move.to.x, move.to.y);
+      ctx.restore();
+      ctx.strokeStyle = SHIFT_COLOUR;
+      ctx.beginPath();
+      ctx.arc(move.to.x, move.to.y, DUMMY_RADIUS + 2, 0, 2 * Math.PI);
+      ctx.stroke();
+    } else if (!overlay.ghostVertices.some((g) => samePos(g, move.to))) {
       ctx.beginPath();
       ctx.arc(move.to.x, move.to.y, 5, 0, 2 * Math.PI);
       ctx.fill();
     }
   });
+  ctx.restore();
+}
+
+const DUMMY_RADIUS = 12;
+
+function drawDummyVertex(ctx, d, x = d.x, y = d.y) {
+  ctx.save();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.arc(x, y, DUMMY_RADIUS, 0, 2 * Math.PI);
+  ctx.fillStyle = d.kind === 'projected' ? '#f43f5e' : d.kind === 'boundary' ? '#38bdf8' : '#0f172a';
+  ctx.fill();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  if (d.label) {
+    ctx.fillStyle = d.kind === 'boundary' ? '#0f172a' : '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 9px "Segoe UI", sans-serif';
+    ctx.fillText(d.label, x, y);
+  }
   ctx.restore();
 }
 
@@ -1100,7 +1249,7 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
   if (state) drawFormedRectangles(ctx, state);
   drawGraph(ctx, renderVertices, renderEdges, {});
   if (!state) return;
-  drawRectangleLabels(ctx, state);
+  drawRectangleLabels(ctx, state, renderVertices.map((v) => ({ x: v.x, y: v.y, r: VERTEX_RADIUS })));
 
   (state.traversal || []).forEach((item) => {
     const previous = item.previous;
@@ -1212,10 +1361,6 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
   const shiftOverlay = state.shiftOverlay ? buildShiftOverlay(state, vertices, edges, renderVertices, renderEdges) : null;
   if (shiftOverlay) drawShiftOverlayLines(ctx, shiftOverlay);
 
-  renderVertices.forEach((vertex) => {
-    drawVertexShape(ctx, vertex.x, vertex.y, vertex.id, '#0a84ff', false);
-  });
-
   (state.traversal || []).forEach((item) => {
     ctx.beginPath();
     ctx.arc(item.x, item.y, item.isFront ? 9 : 6, 0, 2 * Math.PI);
@@ -1223,15 +1368,11 @@ export function drawRefinementMainCanvas(ctx, vertices, edges, state) {
     ctx.fill();
   });
 
-  (state.dummyVertices || []).forEach((d) => {
-    ctx.beginPath();
-    ctx.arc(d.x, d.y, 7, 0, 2 * Math.PI);
-    ctx.fillStyle = d.kind === 'projected' ? '#f43f5e' : d.kind === 'boundary' ? '#38bdf8' : '#0f172a';
-    ctx.fill();
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.stroke();
+  renderVertices.forEach((vertex) => {
+    drawVertexShape(ctx, vertex.x, vertex.y, vertex.id, '#0a84ff', false);
   });
+
+  (state.dummyVertices || []).forEach((d) => drawDummyVertex(ctx, d));
 
   if (state.activeCorner) {
     ctx.beginPath();
@@ -1571,7 +1712,7 @@ export function RefinementFailurePanel({ failure, styles }) {
   );
 }
 
-export function RefinementOriginalGraphPanel({ rightCanvasRef, canvasWidth, canvasHeight, styles }) {
+export function RefinementOriginalGraphPanel({ rightCanvasRef, canvasWidth, canvasHeight, refinementAlgoMode, currentState, styles }) {
   return (
     <div style={{ ...styles.panel, display: 'flex', flexDirection: 'column', height: '100%', padding: '15px' }}>
       <h3 style={{ ...styles.panelTitle, fontSize: '20px', marginBottom: '10px' }}>Original Graph</h3>
@@ -1579,7 +1720,15 @@ export function RefinementOriginalGraphPanel({ rightCanvasRef, canvasWidth, canv
       <div style={{ flex: 1, backgroundColor: '#0f172a', borderRadius: '8px', overflow: 'hidden', position: 'relative' }}>
         <canvas ref={rightCanvasRef} width={canvasWidth} height={canvasHeight} style={{ width: '100%', height: 'auto', display: 'block' }} />
       </div>
-      <div style={{ marginTop: '15px', fontSize: '15px', color: '#cbd5e1', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+      <RefinementStatusBox refinementAlgoMode={refinementAlgoMode} currentState={currentState} styles={styles} />
+    </div>
+  );
+}
+// Colour / symbol legend — shown under the main (refined) canvas.
+export function RefinementLegend({ refinementAlgoMode, styles }) {
+  if (refinementAlgoMode === 'idle') return null;
+  return (
+    <div style={{ ...styles.statusBox, fontSize: '15px', color: '#cbd5e1', gap: '10px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '14px', height: '14px', borderRadius: '50%', backgroundColor: '#0f172a', border: '2px solid #fff' }}></div> <strong>Dummy (bend):</strong> existing bend point.</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '14px', height: '14px', borderRadius: '50%', backgroundColor: '#38bdf8', border: '2px solid #fff' }}></div> <strong>Dummy (boundary):</strong> a corner of the surrounding rectangle.</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '14px', height: '14px', borderRadius: '50%', backgroundColor: '#f43f5e', border: '2px solid #fff' }}></div> <strong>Dummy (projected):</strong> project(e) — either a T-junction splitting an existing wall (or the rectangle) in two, or a landing exactly on an existing vertex.</div>
@@ -1587,7 +1736,6 @@ export function RefinementOriginalGraphPanel({ rightCanvasRef, canvasWidth, canv
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '16px', height: '4px', backgroundColor: '#f43f5e' }}></div> <strong>Border edge</strong> — the surrounding rectangle, once it's a real part of the graph.</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ display: 'flex', flexShrink: 0 }}><div style={{ width: '10px', height: '14px', backgroundColor: '#3b82f6', opacity: 0.6 }}></div><div style={{ width: '10px', height: '14px', backgroundColor: '#f59e0b', opacity: 0.6 }}></div><div style={{ width: '10px', height: '14px', backgroundColor: '#22c55e', opacity: 0.6 }}></div></div> <strong>Shaded rectangle (R1, R2, …)</strong> — a face that has become a rectangle. Neighbouring rectangles never share a colour (greedy colouring).</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}><div style={{ width: '16px', height: '0px', borderTop: '4px dashed #a855f7', flexShrink: 0 }}></div> <strong>Shift preview (purple)</strong> — how the graph will look after front(e) is extended, drawn over the current graph.</div>
-      </div>
     </div>
   );
 }
